@@ -8,7 +8,7 @@
  *
  *  1. Frame rate: extra interpolated frames between game ticks (fps.inc); world map / cutscenes optionally at 30.
  *  2. Font:       raises the glyph-cache resolution multiplier (hard-coded to 2 = 720p) to match the screen height.
- *  3. Icons:      replaces the keyboard / gamepad button atlases with high-resolution versions (hdtex\*.hdt).
+ *  3. Icons / UI: replaces the button icons and the interface textures with high-resolution versions (hdtex\*.hdt, hdtex\ui\*.hdt).
  *  4. Window:     sets the game's window size to the monitor's native resolution (Auto=1).
  *  5. Debug menu: optional hotkey (DebugMenuKey) for the developers' menu that is still compiled into the game.
  *
@@ -95,7 +95,7 @@ static int gl_fake_ret(int id) { (void)id; return 0; }
 #include "gl_hooks.inc"
 
 typedef struct { DWORD crc, uw, uh, scale, cw, ch; char path[MAX_PATH]; BYTE* data; int failed; } HDTEX;
-static HDTEX g_tex[16]; static int g_ntex;
+static HDTEX g_tex[64]; static int g_ntex;
 
 static DWORD g_crctab[256]; static int g_crcinit;
 static DWORD crc32buf(const BYTE* p, size_t n)
@@ -106,16 +106,16 @@ static DWORD crc32buf(const BYTE* p, size_t n)
     return c ^ 0xFFFFFFFFu;
 }
 
-static void load_hdtex_index(void)
+static void load_hdtex_index(const char* sub)
 {
     char pat[MAX_PATH]; WIN32_FIND_DATAA fd; HANDLE h;
-    _snprintf(pat, sizeof pat, "%s\\hdtex\\*.hdt", g_dir);
+    _snprintf(pat, sizeof pat, "%s\\hdtex\\%s*.hdt", g_dir, sub);
     h = FindFirstFileA(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         char fn[MAX_PATH]; FILE* f; DWORD hdr[7];
-        if (g_ntex >= 16) break;
-        _snprintf(fn, sizeof fn, "%s\\hdtex\\%s", g_dir, fd.cFileName);
+        if (g_ntex >= 64) break;
+        _snprintf(fn, sizeof fn, "%s\\hdtex\\%s%s", g_dir, sub, fd.cFileName);
         f = fopen(fn, "rb"); if (!f) continue;
         if (fread(hdr, 4, 7, f) == 7 && hdr[0] == 0x31544448u /* 'HDT1' */ && hdr[4] >= 1 && hdr[4] <= 8 && hdr[5] > 0 && hdr[6] > 0 && hdr[5] <= hdr[2] && hdr[6] <= hdr[3]) {
             HDTEX* t = &g_tex[g_ntex++];
@@ -238,6 +238,13 @@ static void wait_until(double t)
     }
 }
 
+static double g_swapcost;
+static void timed_swap(void* w)
+{
+    double t = qms(), d;
+    o_SwapWindow(w);
+    d = qms() - t; g_swapcost += (d - g_swapcost) * (d > g_swapcost ? 0.5 : 0.05);     /* rises fast, decays slowly */
+}
 static int cur_H(void)
 {
     /* with vsync on a rate above the refresh rate can only be shown partially: never ask for more than the monitor can display */
@@ -328,17 +335,14 @@ static void fps_swap(void* w)
     int T = g_tick_T, K = 1, can;
     can = g_recording && !C->bad && g_have_prev && g_prev_T == T && T > 0 && T == *g_tickvar;
     if (g_devtools && g_have_prev && g_pairs.link && g_pairs.n == C->n) { char go[MAX_PATH]; _snprintf(go, sizeof go, "%s/dump.go", g_capdir); if (GetFileAttributesA(go) != INVALID_FILE_ATTRIBUTES) { DeleteFileA(go); fps_dump_frame(C, P, &g_pairs); } }
-    if (cfg_cut30 && g_recording && !C->bad) {
-        /* Free-roam screens always carry the bottom hint bar (three 12-vertex ortho quads + glyphs) or window panels (54-vertex 9-slice quads), menus and battles
-           carry panels too. A cutscene is 3D with neither (only subtitles). 20 such ticks in a row switch to the game's own rate; any panel switches back after 3 ticks. */
-        int i, win = 0, has3d = 0, n12 = 0, cand;
-        for (i = 0; i < C->n; i++) if (C->c[i].id == GLI_glDrawArrays) {
-            const DRAWHDR* hd = (const DRAWHDR*)(C->data + C->c[i].off);
-            if (C->c[i].flags & 1) { if (hd->count == 54) win = 1; else if (hd->count == 12) n12++; } else has3d = 1;
-        }
-        cand = has3d && !win && n12 < 3;
-        if (cand) { g_nopanel_off = 0; if (!g_incut && ++g_nowin_ticks >= 20) { g_incut = 1; if (g_devtools) L("cutscene mode ON"); } }
-        else { g_nowin_ticks = 0; if (g_incut && ++g_nopanel_off >= 3) { g_incut = 0; g_nopanel_off = 0; if (g_devtools) L("cutscene mode OFF (win=%d has3d=%d n12=%d)", win, has3d, n12); } }
+    if (cfg_cut30 && g_evflag && g_scene) {
+        /* Cinematic cutscenes play on their own stages named "eNN_NN"; dialogue scenes on ordinary maps and battles are left alone.
+           3 ticks in a row switch to the game's own rate, the player getting control back switches at once. */
+        int cand = 0;
+        __try { volatile const char* n = g_scene; cand = T == 30 && *g_evflag && n[0] == 'e' && n[1] >= '0' && n[1] <= '9' && n[2] >= '0' && n[2] <= '9'; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { g_evflag = NULL; }
+        if (cand) { if (!g_incut && ++g_cut_ticks >= 3) { g_incut = 1; if (g_devtools) L("cutscene mode ON"); } }
+        else { g_cut_ticks = 0; if (g_incut) { g_incut = 0; if (g_devtools) L("cutscene mode OFF"); } }
         if (g_incut) can = 0;
     }
     if (cfg_wm30 && g_mapname && can && T == 30) {
@@ -365,6 +369,7 @@ static void fps_swap(void* w)
             for (;;) {
                 double al = (G - S) / Pms;
                 if (al > 1.0 + 1e-6 || guard++ > 256) break;
+                if (al > 0.0 && qms() > G + 0.5 * Tv) { G += Tv; continue; }      /* presents run slower than the grid: skip, never stretch the tick */
                 if (al > 0.0) {
                     wait_until(G - 1.2);
                     { double tr = qms(); g_replaying = 1; replay_frame(C, P, &g_pairs, (float)(al < 1.0 ? al : 1.0)); g_replaying = 0; tr = qms() - tr; g_rp_sum += tr; g_rp_n++; if (tr > g_rp_max) g_rp_max = tr; }
@@ -381,12 +386,13 @@ static void fps_swap(void* w)
             double t = S + i * slot;
             wait_until(t);
             if (qms() > t + slot * 0.9) continue;                 /* running late: drop this in-between frame */
+            if (g_swapcost > 1.5 * slot && qms() + 2.0 * g_swapcost > S + Pms) continue;   /* slow presents: no room left for it and the tick's own frame */
             g_replaying = 1; replay_frame(C, P, &g_pairs, (float)i / (float)K); g_replaying = 0;
-            seq_capture(); o_SwapWindow(w); dirty = 1; g_stat_frames++; note_present(slot);
+            seq_capture(); timed_swap(w); dirty = 1; g_stat_frames++; note_present(slot);
         }
         wait_until(S + Pms);
         if (dirty) { g_replaying = 1; replay_frame(C, NULL, NULL, 1.0f); g_replaying = 0; }
-        seq_capture(); o_SwapWindow(w); g_stat_frames++; note_present(slot);
+        seq_capture(); timed_swap(w); g_stat_frames++; note_present(slot);
         g_S = S + Pms; g_haveS = 1; g_suppress_delay = 1; g_stat_ticks++;
     done_present:;
     } else {
@@ -629,7 +635,8 @@ static void do_init(void)
     {
         HMODULE gl = GetModuleHandleA("opengl32.dll");
         if (gl) p_GetIntegerv = (PFN_GetIntegerv)GetProcAddress(gl, "glGetIntegerv");
-        if (g_autoall || GetPrivateProfileIntA("hdmod", "HDIcons", 1, g_ini)) load_hdtex_index();
+        if (g_autoall || GetPrivateProfileIntA("hdmod", "HDIcons", 1, g_ini)) load_hdtex_index("");
+        if (g_autoall || GetPrivateProfileIntA("hdmod", "HDInterface", 1, g_ini)) load_hdtex_index("ui\\");
         g_glhooks = gl_install();
         L("GL hooks installed: %d of %d", g_glhooks, GLI_COUNT);
     }
@@ -684,6 +691,20 @@ static void do_init(void)
             g_mapname = (const char*)(*(DWORD*)(site + 5) + *(DWORD*)(tgt + 2));
             L("map name at %p", (void*)g_mapname);
         } else L("map-name signature not found (acc=%p site=%p) -> WorldMap30fps unavailable", acc, site);
+    }
+
+    /* --- cutscene state (for Cutscenes30fps) ---
+       IsEventRunning() = "mov al,[flag]; ret", asked by the field update right after "xor bl,bl";
+       the event-scene loader is called as "mov ecx, SceneLoader; mov byte [SceneLoader+0x34], 0", its stage name sits at +3 */
+    {
+        BYTE* site = scan(g_text, g_textlen, "32 DB E8 ?? ?? ?? ?? 84 C0 74 ?? 80 BF 28 01 00 00 64");
+        BYTE* tgt = site ? site + 7 + *(int*)(site + 3) : NULL;
+        BYTE* ld = scan(g_text, g_textlen, "B9 ?? ?? ?? ?? C6 05 ?? ?? ?? ?? 00 E8 ?? ?? ?? ?? A0");
+        if (site && tgt[0] == 0xA0 && tgt[5] == 0xC3 && ld && *(DWORD*)(ld + 7) == *(DWORD*)(ld + 1) + 0x34) {
+            g_evflag = *(const BYTE**)(tgt + 1);
+            g_scene = (const char*)(*(DWORD*)(ld + 1) + 3);
+            L("event flag at %p, event scene at %p", (void*)g_evflag, (void*)g_scene);
+        } else L("cutscene signatures not found (event=%p scene=%p) -> Cutscenes30fps unavailable", site, ld);
     }
 
     /* --- debug menu hotkey --- */

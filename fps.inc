@@ -23,8 +23,10 @@ static double cfg_max2d = 24.0;        /* max vertex displacement still interpol
 static double cfg_max3d = 40.0;         /* same for 3D; 0 = unlimited */
 static int cfg_wm30 = 1;                /* 1 = world map (fields f00/f01/f02) at the game's own 30 fps */
 static volatile const char* g_mapname;  /* live name of the current map (GameData +0x2340), found by signature */
-static int cfg_cut30 = 1;               /* 1 = cutscenes (no window/HUD panels on screen) are shown at the game's own 30 fps */
-static int g_nowin_ticks, g_incut, g_nopanel_off;
+static int cfg_cut30 = 1;               /* 1 = cinematic cutscenes (the subtitled ones) are shown at the game's own 30 fps */
+static volatile const BYTE* g_evflag;   /* "event script running" flag, found by signature */
+static volatile const char* g_scene;    /* name of the loaded event scene ("eNN_NN" for cinematic stages), found by signature */
+static int g_cut_ticks, g_incut;
 static double cfg_nonrigid = 0.0;       /* draws whose shape deforms by more than this fraction of their size are not interpolated */
 static double cfg_cutrot = 0.45;       /* camera-matrix rotation delta above which the tick is treated as a camera cut */
 static double cfg_cuttrans = 0.0;      /* translation delta above which the tick is a cut (0 = off) */
@@ -167,6 +169,18 @@ static double draw_extent(const DRAWHDR* h, const BYTE* base)
     return ext;
 }
 
+/* a fast move (camera dolly, a dash) shifts every vertex of a part by about the same vector; such a part may be interpolated however far it travels,
+   while a part replaced by a different mesh of the same layout deviates from its mean shift and must not be smeared */
+static int rigid_shift(const float* fc, const float* fp, unsigned count, unsigned sz, unsigned st, double ext)
+{
+    double mean[3] = { 0, 0, 0 }, dev = 0; unsigned q, e, ne = sz < 3 ? sz : 3;
+    if (ne < 3 || !count) return 0;
+    for (q = 0; q < count; q++) for (e = 0; e < ne; e++) mean[e] += fc[q * st + e] - fp[q * st + e];
+    for (e = 0; e < ne; e++) mean[e] /= count;
+    for (q = 0; q < count; q++) for (e = 0; e < ne; e++) { double d = fc[q * st + e] - fp[q * st + e] - mean[e]; if (d < 0) d = -d; if (d > dev) dev = d; }
+    return dev <= 0.12 * ext + 1.5;
+}
+
 static unsigned next_draw_sig(const FRAME* F, int i)
 {
     int j; for (j = i + 1; j < F->n && j < i + 96; j++) if (F->c[j].id == GLI_glDrawArrays) return F->c[j].sig;
@@ -290,7 +304,8 @@ static void pairs_build(FRAME* P, FRAME* C, PAIRS* pr)
                 const float* fc = (const float*)(C->data + hc->a[0].off); const float* fp = (const float*)(P->data + hp->a[0].off);
                 unsigned sz = hc->a[0].size, st = hc->a[0].stride / 4, q; double md = 0; int allow = 1;
                 for (q = 0; q < hc->count; q++) { unsigned e; for (e = 0; e < sz; e++) { double d = fc[q * st + e] - fp[q * st + e]; if (d < 0) d = -d; if (d > md) md = d; } }
-                if (r->flags & 1) { if (cfg_max2d > 0 && md > cfg_max2d) allow = 0; } else { if (cfg_max3d > 0 && md > cfg_max3d) allow = 0; }
+                if (r->flags & 1) { if (cfg_max2d > 0 && md > cfg_max2d) allow = 0; }
+                else if (cfg_max3d > 0 && md > cfg_max3d && !rigid_shift(fc, fp, hc->count, sz, st, draw_extent(hc, C->data))) allow = 0;
                 if (g_pairlog && md > g_pairlog_thr && g_pairlog_left > 0) { g_pairlog_left--; L("pair: draw#%d mode=%u count=%u tex=%u ortho=%d maxdelta=%.2f accepted=%d", i, hc->mode, hc->count, hc->tex, r->flags & 1, md, allow); }
                 /* HUD / menu quads (ortho): a different glyph (other texture coordinates) or a panel of another size is a different element that merely sits at
                    the same place in the draw order (text that changed length, a new name banner...) - show it as the game drew it, never slide it from the old one */
